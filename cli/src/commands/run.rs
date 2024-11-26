@@ -25,7 +25,7 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use futures::TryStreamExt as _;
+use futures::TryStreamExt;
 use itertools::Itertools as _;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::CommitId;
@@ -384,11 +384,11 @@ pub struct RunArgs {
     // TODO: align with bisect run --
     shell_command: String,
 
-    /// The revisions to change.
+    /// The revisions to change. If this is not set `revsets.run` will be used instead.
     #[arg(
         long = "revision",
         short,
-        default_value = "reachable(@, mutable())",
+        default_value = "@",
         value_name = "REVSETS",
         alias = "revisions"
     )]
@@ -415,26 +415,25 @@ pub async fn cmd_run(
 ) -> Result<(), CommandError> {
     let mut workspace_command = command.workspace_helper(ui).await?;
     // The commits are already returned in reverse topological order.
-    let resolved_commits: Vec<_> = workspace_command
-        .parse_union_revsets(ui, &args.revisions)?
-        .evaluate_to_commits()?
-        .try_collect()
-        .await?;
-
-    // Running on the root commit (or any immutable commit) is nonsensical;
-    // silently drop those from the input and bail if nothing remains.
-    let root_id = workspace_command.repo().store().root_commit_id().clone();
-    let resolved_commits: Vec<_> = resolved_commits
-        .into_iter()
-        .filter(|c| c.id() != &root_id)
-        .collect();
-    if resolved_commits.is_empty() {
-        return Ok(());
-    }
+    let resolved_commits: Vec<_> = if args.revisions.is_empty() {
+        let revs = workspace_command.settings().get_string("revsets.run")?;
+        workspace_command
+            .parse_revset(ui, &RevisionArg::from(revs))?
+            .evaluate_to_commits()?
+            .try_collect()
+            .await?
+    } else {
+        workspace_command
+            .parse_union_revsets(ui, &args.revisions)?
+            .evaluate_to_commits()?
+            .try_collect()
+            .await?
+    };
 
     workspace_command
         .check_rewritable(resolved_commits.iter().ids())
         .await?;
+
     // Jobs are resolved in this order:
     // 1. Commandline argument iff > 0.
     // 2. the amount of cores available.
