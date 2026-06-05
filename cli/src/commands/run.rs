@@ -194,6 +194,10 @@ struct RunJob {
     stdout: Vec<u8>,
     /// Bytes the subprocess wrote to its stderr, captured in full.
     stderr: Vec<u8>,
+    /// True if the command wasn't run because the per-commit working directory
+    /// (the subdirectory `jj run` was invoked from) didn't exist in this
+    /// commit's tree.
+    skipped: bool,
 }
 
 // TODO: make this more revset/commit stream friendly.
@@ -202,6 +206,7 @@ async fn run_inner(
     sender: Sender<RunJob>,
     handle: &tokio::runtime::Handle,
     shell_command: Arc<String>,
+    subdir: Arc<PathBuf>,
     base_path: Arc<PathBuf>,
     commits: Arc<Vec<Commit>>,
 ) -> Result<(), RunError> {
@@ -215,6 +220,7 @@ async fn run_inner(
                 base_path.clone(),
                 commit.clone(),
                 shell_command.clone(),
+                subdir.clone(),
             ),
             handle,
         );
@@ -248,10 +254,30 @@ async fn rewrite_commit(
     base_path: Arc<PathBuf>,
     commit: Commit,
     shell_command: Arc<String>,
+    subdir: Arc<PathBuf>,
 ) -> Result<RunJob, RunError> {
     let old_id = commit.id().clone();
 
     let (working_copy_dir, mut tree_state) = create_working_copy(&base_path, &commit).await?;
+
+    // Resolve where the command should run. If the subdir doesn't exist in this
+    // commit's checked-out tree, skip the commit entirely.
+    let exec_dir = working_copy_dir.join(subdir.as_path());
+    if !exec_dir.is_dir() {
+        tracing::debug!(
+            ?exec_dir,
+            commit = old_id.hex(),
+            "subdirectory does not exist in commit; skipping"
+        );
+        return Ok(RunJob {
+            old_id,
+            new_tree: None,
+            dirty: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            skipped: true,
+        });
+    }
 
     // TODO: Later this should take some trait which allows `run` to integrate with
     // something like Bazels RE protocol.
@@ -274,7 +300,7 @@ async fn rewrite_commit(
         .arg(first_arg)
         .arg(shell_command.as_str())
         // set cwd to the subdirectory inside the working copy.
-        .current_dir(&working_copy_dir)
+        .current_dir(&exec_dir)
         // .arg()
         // TODO: relativize
         // .env("JJ_PATH", working_copy_dir)
@@ -329,6 +355,7 @@ async fn rewrite_commit(
         dirty,
         stdout: output.stdout,
         stderr: output.stderr,
+        skipped: false,
     })
 }
 
@@ -338,8 +365,7 @@ async fn rewrite_commit(
 /// amends the revision with the resulting working copy. Descendants are rebased
 /// on top of the amended revisions.
 ///
-/// The command is executed from the root of the repository with the following
-/// environment variables set:
+/// The command is executed with the following environment variables set:
 ///
 /// - JJ_CHANGE_ID
 /// - JJ_COMMIT_ID
@@ -375,6 +401,11 @@ pub struct RunArgs {
     /// How many processes should run in parallel, uses by default all cores.
     #[arg(long, short)]
     jobs: Option<usize>,
+
+    /// Run the command from the working-copy root in each commit instead of
+    /// from the subdirectory `jj run` was invoked from.
+    #[arg(long)]
+    root: bool,
 }
 
 pub async fn cmd_run(
@@ -421,6 +452,19 @@ pub async fn cmd_run(
     let mut done_commits = HashSet::new();
     let (sender_tx, mut receiver) = mpsc::channel(resolved_commits.len());
 
+    // Run each command from the subdirectory the user invoked `jj run` from,
+    // unless `--root` overrides that. The subdir is relative to the workspace
+    // root, which is canonical (per `CommandHelper::cwd` docs).
+    let subdir = if args.root {
+        PathBuf::new()
+    } else {
+        command
+            .cwd()
+            .strip_prefix(workspace_command.workspace_root())
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    };
+
     let store = workspace_command.repo().store().clone();
     let mut tx = workspace_command.start_transaction();
     let repo_path = tx.base_workspace_helper().repo_path();
@@ -437,6 +481,7 @@ pub async fn cmd_run(
         sender_tx,
         rt.handle(),
         Arc::new(shell_command.clone()),
+        Arc::new(subdir.clone()),
         base_path,
         Arc::new(resolved_commits.clone()),
     )
@@ -446,6 +491,19 @@ pub async fn cmd_run(
     let mut visited = 0;
     loop {
         if let Some(res) = receiver.recv().await {
+            if res.skipped {
+                writeln!(
+                    ui.stderr(),
+                    "Skipped commit {}: directory does not exist: {}",
+                    res.old_id.hex(),
+                    subdir.display(),
+                )?;
+                visited += 1;
+                if visited == stored_len {
+                    break;
+                }
+                continue;
+            }
             // Emit the subprocess's captured streams. Acquiring `ui.stdout()` /
             // `ui.stderr()` for the duration of the write keeps each commit's
             // output from interleaving with another's.

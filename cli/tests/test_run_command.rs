@@ -256,6 +256,79 @@ fn test_run_sets_env_vars() {
 }
 
 #[test]
+fn test_run_from_subdir_skips_commits_without_it() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    // First commit has only root-level files; no `sub/` exists yet.
+    work_dir.write_file("seed.txt", "seed");
+    work_dir.run_jj(&["commit", "-m", "no-sub"]).success();
+    // Second commit adds `sub/file.txt`, so `sub/` exists from here on.
+    work_dir.write_file("sub/file.txt", "x");
+    work_dir.run_jj(&["commit", "-m", "with-sub"]).success();
+
+    // Run from inside sub/ on both ancestors. The command creates `ran.txt`
+    // in cwd, so we can later tell where it ran. The `no-sub` commit has no
+    // `sub/` directory and should be skipped; the `with-sub` commit has
+    // `sub/` and should be rewritten with `sub/ran.txt` added.
+    let sub_dir = work_dir.dir("sub");
+    let output = sub_dir
+        .run_jj(&["run", "touch ran.txt", "-r", "@-|@--"])
+        .success()
+        .normalize_backslash();
+    insta::assert_snapshot!(output.stderr, @r"
+    Skipped commit 3bb1f1ca3c09a8e6be46ef48515803464b16b426: directory does not exist: sub
+    Rewrote 1 commits with touch ran.txt
+    Working copy  (@) now at: kkmpptxz 3548431a (empty) (no description set)
+    Parent commit (@-)      : rlvkpnrz 3aa9a235 with-sub
+    Added 1 files, modified 0 files, removed 0 files
+    [EOF]
+    ");
+
+    // The rewritten `with-sub` commit has `sub/ran.txt`, alongside the
+    // pre-existing `sub/file.txt`.
+    insta::assert_snapshot!(
+        work_dir
+            .run_jj(&["file", "list", "-r", "@-"])
+            .normalize_backslash(),
+        @r"
+    seed.txt
+    sub/file.txt
+    sub/ran.txt
+    [EOF]
+    "
+    );
+}
+
+#[test]
+fn test_run_root_flag() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    work_dir.write_file("sub/file.txt", "x");
+    work_dir.run_jj(&["commit", "-m", "with-sub"]).success();
+
+    // Invoke `jj run` from inside sub/, but pass `--root` so the command
+    // executes from the workspace root and `ran.txt` lands at the top level.
+    let sub_dir = work_dir.dir("sub");
+    sub_dir
+        .run_jj(&["run", "--root", "touch ran.txt", "-r", "@-"])
+        .success();
+
+    insta::assert_snapshot!(
+        work_dir
+            .run_jj(&["file", "list", "-r", "@-"])
+            .normalize_backslash(),
+        @r"
+    ran.txt
+    sub/file.txt
+    [EOF]
+    "
+    );
+}
+
+#[test]
 fn test_run_failure_rewrites_nothing() {
     let test_env = TestEnvironment::default();
     test_env.run_jj_in(".", ["git", "init", "repo"]).success();
